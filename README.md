@@ -16,7 +16,8 @@ local test can reach, because they happen inside npm:
 Rehearsing those on a package nobody installs is cheaper than finding them out
 on a real release, which is the only reason this name exists.
 
-Every version here is published under the `rehearsal` dist-tag, so this package
-has no `latest` and `npm install` of it fails rather than resolving to a stub.
+Rehearsal versions are published under the `rehearsal` dist-tag and must not
+advance `latest`. npm created an unavoidable `latest` tag when the package was
+bootstrapped, so a bare install may resolve only to the inert `0.0.0` stub.
 
 Do not depend on this.
