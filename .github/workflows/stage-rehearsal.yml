@@ -1,0 +1,369 @@
+name: Stage rehearsal
+
+# The one-package npm/OIDC protocol rehearsal.
+#
+# This is not a rehearsal of Format's release. It publishes one throwaway
+# package to prove the five things Format's own tests cannot reach, because they
+# are npm's behaviour rather than ours:
+#
+#   1. GitHub's OIDC identity authenticates `npm stage publish`.
+#   2. A stage-only trusted publisher refuses an ordinary publish.
+#   3. A staged version can be rejected.
+#   4. The same version and the same bytes can then be staged again.
+#   5. The version stays unavailable until it is approved.
+#
+# Two of those need opposite outcomes from the same credential, so the tag
+# decides which one runs. An ordinary tag stages. A tag ending in
+# `-publish-probe` instead attempts an ordinary publish and fails the run if npm
+# allows it. They are separate tags because a publish that unexpectedly succeeds
+# takes that version permanently, and the staging sequence needs a version it can
+# still reject and restage.
+#
+# The refusal has to come from this file. npm binds a publisher to one workflow
+# filename, so an ordinary publish attempted from a second workflow would be
+# refused for having the wrong name, which says nothing about stage-only.
+#
+# What this copies from the production workflow is the shape that matters: the
+# packing and the credential in separate jobs, and no repository code, package
+# script or dependency running in the job that holds the credential. What it
+# deliberately does not copy is Format's twelve-package contract — no release
+# manifest, no ordering, no publish surface. One package, one tarball.
+#
+# The file name, the environment and the dist-tag are all part of what the
+# trusted publisher is bound to. Renaming any of them breaks the binding until
+# it is reconfigured to match.
+
+# A version tag and nothing else. A manual dispatch or a branch trigger would
+# each be a route to the staging identity that does not begin with a tag.
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: stage-rehearsal
+  cancel-in-progress: false
+
+# Granted per job. Workflow-wide `id-token: write` would let the packing job
+# mint the npm identity too.
+permissions: {}
+
+env:
+  # Never `latest`. A rehearsal package that took the default tag would be what
+  # a bare install of this name resolved to.
+  DIST_TAG: rehearsal
+  PACKAGE_NAME: '@tjramage/oidc-rehearsal'
+  NPM_REGISTRY: https://registry.npmjs.org/
+  # Node 24 LTS and the npm it bundles, matching what Format's release pins.
+  NODE_VERSION: 24.19.0
+  NPM_VERSION: 11.17.0
+  # The first npm with `npm stage publish`.
+  NPM_STAGED_PUBLISH_FLOOR: 11.15.0
+
+jobs:
+  prepare:
+    name: pack the rehearsal package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # No id-token. This job holds no credential, which is what makes it the
+    # place where packing happens.
+    permissions:
+      contents: read
+    steps:
+      # The credential this checkout would persist is not needed by anything
+      # below, so it is not written into git configuration.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # Caching is off, stated rather than defaulted: a cache is content another
+      # run wrote, restored into the run that decides what npm receives.
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.19.0
+          package-manager-cache: false
+
+      - name: The toolchain is the one this rehearsal pins
+        run: |
+          node_version=$(node --version | sed 's/^v//')
+          npm_version=$(npm --version)
+
+          if [ "$node_version" != "$NODE_VERSION" ]; then
+            echo "::error::node is ${node_version} and this rehearsal pins ${NODE_VERSION}"
+            exit 1
+          fi
+          if [ "$npm_version" != "$NPM_VERSION" ]; then
+            echo "::error::npm is ${npm_version} and Node ${NODE_VERSION} bundles ${NPM_VERSION}"
+            exit 1
+          fi
+          echo "node ${node_version}, npm ${npm_version}"
+
+      # No install and no lifecycle scripts. The package has no dependencies and
+      # no scripts, and `--ignore-scripts` makes that structural rather than a
+      # property of the manifest that happens to hold today.
+      - name: Pack the package
+        run: |
+          mkdir -p "$RUNNER_TEMP/stage"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/stage"
+
+          count=$(find "$RUNNER_TEMP/stage" -name '*.tgz' -type f | wc -l)
+          if [ "$count" -ne 1 ]; then
+            echo "::error::packing produced ${count} tarballs and exactly one was expected"
+            exit 1
+          fi
+
+      # What npm would publish this as, read from the tarball rather than from
+      # the manifest on disk. The tag decides the version, so a tag that does not
+      # match the package stops the run here rather than staging the wrong number.
+      - name: The tarball is this package at this tag
+        run: |
+          tarball=$(find "$RUNNER_TEMP/stage" -name '*.tgz' -type f)
+          tar -xzOf "$tarball" package/package.json > "$RUNNER_TEMP/packed.json"
+
+          node -e '
+            const { readFileSync } = require("node:fs")
+            const [file, name, version] = process.argv.slice(1)
+            const packed = JSON.parse(readFileSync(file, "utf8"))
+            const fail = message => { console.error(`::error::${message}`); process.exitCode = 1 }
+
+            if (packed.name !== name) fail(`the tarball would publish as ${packed.name}, not ${name}`)
+            if (packed.version !== version) fail(`the tarball is version ${packed.version}, and the tag says ${version}`)
+            if (packed.private) fail("the tarball is marked private, which npm would refuse")
+            if (process.exitCode !== 1) console.log(`${packed.name}@${packed.version}`)
+          ' "$RUNNER_TEMP/packed.json" "$PACKAGE_NAME" "${GITHUB_REF_NAME#v}"
+
+      - name: Record the digest
+        run: |
+          cd "$RUNNER_TEMP/stage"
+          sha256sum ./*.tgz > tarball.sha256
+          cat tarball.sha256
+
+      - name: Upload the tarball
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rehearsal-${{ github.ref_name }}
+          path: ${{ runner.temp }}/stage
+          retention-days: 7
+          if-no-files-found: error
+
+  # An ordinary publish, attempted so npm's answer goes on the record.
+  #
+  # This job decides one thing only: a publish that succeeds is a finding, and it
+  # fails the run. It cannot decide the opposite. A registry outage, an identity
+  # npm would not accept, a tarball that never arrived and a stage-only
+  # restriction all leave npm exiting non-zero, so a non-zero exit is not by
+  # itself evidence that the publisher is restricted.
+  #
+  # What the steps below do is rule out the causes that can be ruled out — an
+  # unreachable registry, a tarball that is not the one that was packed — and
+  # then print exactly what npm said. Attributing that message is the operator's
+  # step, and the runbook says so.
+  #
+  # It runs under its own tag because a version taken by a successful publish is
+  # gone, and the staging sequence needs one it can still reject.
+  publish-attempted:
+    name: attempt an ordinary publish
+    needs: prepare
+    if: ${{ endsWith(github.ref_name, '-publish-probe') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: npm-scratch
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.19.0
+          package-manager-cache: false
+          registry-url: https://registry.npmjs.org
+
+      # Asserted here as well, so a refusal is attributable to the publisher
+      # rather than to an npm that could not have published anyway.
+      - name: The toolchain is the one this rehearsal pins
+        run: |
+          node_version=$(node --version | sed 's/^v//')
+          npm_version=$(npm --version)
+
+          if [ "$node_version" != "$NODE_VERSION" ]; then
+            echo "::error::node is ${node_version} and this rehearsal pins ${NODE_VERSION}"
+            exit 1
+          fi
+          if [ "$npm_version" != "$NPM_VERSION" ]; then
+            echo "::error::npm is ${npm_version} and Node ${NODE_VERSION} bundles ${NPM_VERSION}"
+            exit 1
+          fi
+          echo "node ${node_version}, npm ${npm_version}"
+
+      # An unreachable registry would fail the publish below for a reason that
+      # has nothing to do with permissions, and that failure would read exactly
+      # like the result this job is looking for.
+      - name: The registry answers
+        run: |
+          if ! npm ping --registry="$NPM_REGISTRY"; then
+            echo "::error::the registry did not answer, so this run says nothing about what it would allow"
+            exit 1
+          fi
+
+      - name: Download the tarball
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: rehearsal-${{ github.ref_name }}
+          path: ${{ runner.temp }}/stage
+
+      # The same preflight the staging job runs, for the same reason twice over:
+      # a tarball that is missing or altered would make npm refuse, and a refusal
+      # for that reason would be mistaken for the one this job is testing.
+      - name: The tarball is the one that was packed
+        run: |
+          cd "$RUNNER_TEMP/stage"
+          sha256sum --check --strict tarball.sha256
+
+          count=$(find . -name '*.tgz' -type f | wc -l)
+          if [ "$count" -ne 1 ]; then
+            echo "::error::the artifact holds ${count} tarballs and exactly one was expected"
+            exit 1
+          fi
+
+          tar -xzOf ./*.tgz package/package.json > packed.json
+          node -e '
+            const { readFileSync } = require("node:fs")
+            const [file, name, version] = process.argv.slice(1)
+            const packed = JSON.parse(readFileSync(file, "utf8"))
+            const fail = message => { console.error(`::error::${message}`); process.exitCode = 1 }
+
+            if (packed.name !== name) fail(`the tarball would publish as ${packed.name}, not ${name}`)
+            if (packed.version !== version) fail(`the tarball is version ${packed.version}, and the tag says ${version}`)
+            if (process.exitCode !== 1) console.log(`attempting to publish ${packed.name}@${packed.version}`)
+          ' packed.json "$PACKAGE_NAME" "${GITHUB_REF_NAME#v}"
+
+      # The dist-tag is stated even here. If npm does allow this, the version
+      # lands under `rehearsal` rather than becoming what a bare install
+      # resolves to.
+      - name: Attempt the publish and record what npm said
+        run: |
+          cd "$RUNNER_TEMP/stage"
+          tarball=$(find . -name '*.tgz' -type f)
+
+          set +e
+          npm publish "$tarball" --tag "$DIST_TAG" --registry="$NPM_REGISTRY" > publish.log 2>&1
+          status=$?
+          set -e
+
+          echo "npm exited ${status}"
+          cat publish.log
+
+          {
+            echo '## Ordinary publish attempt'
+            echo
+            echo "npm exited \`${status}\`."
+            echo
+            echo '```'
+            cat publish.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$status" -eq 0 ]; then
+            echo "::error::npm accepted an ordinary publish, so this publisher is not restricted to staging"
+            exit 1
+          fi
+
+          echo "::warning::npm did not publish it. Read the message above: this counts as evidence of a stage-only \
+          restriction only if npm says the action was not permitted, and is inconclusive otherwise."
+
+  stage:
+    name: stage it to npm
+    needs: prepare
+    if: ${{ !endsWith(github.ref_name, '-publish-probe') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # The environment the trusted publisher is bound to. A workflow edited on a
+    # branch reaches this job's code and still cannot satisfy the environment's
+    # rule, so no credential is minted outside a version tag.
+    environment: npm-scratch
+    # The only grants in the workflow that mint the npm identity are here and on
+    # the refusal job above. There is no `contents: read`, because this job never
+    # checks the repository out — so no code of ours and no dependency of ours
+    # runs beside the credential. The two pinned actions below do run, which is
+    # the same boundary the production workflow keeps.
+    permissions:
+      id-token: write
+    steps:
+      # `registry-url` writes the .npmrc that points npm at the registry below.
+      # That file names `${NODE_AUTH_TOKEN}` as the credential, and this workflow
+      # sets no such variable, so npm finds no token. Whether it then uses its
+      # OIDC identity is the thing this whole rehearsal exists to find out —
+      # record what happens rather than assuming the empty variable is enough.
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.19.0
+          package-manager-cache: false
+          registry-url: https://registry.npmjs.org
+
+      # Asserted before the credential is used rather than assumed from the
+      # runner's bundle. This job cannot install an npm, so the one it was handed
+      # has to already be able to stage.
+      - name: The toolchain can stage
+        run: |
+          node_version=$(node --version | sed 's/^v//')
+          npm_version=$(npm --version)
+
+          if [ "$node_version" != "$NODE_VERSION" ]; then
+            echo "::error::node is ${node_version} and this rehearsal pins ${NODE_VERSION}"
+            exit 1
+          fi
+          if [ "$npm_version" != "$NPM_VERSION" ]; then
+            echo "::error::npm is ${npm_version} and Node ${NODE_VERSION} bundles ${NPM_VERSION}"
+            exit 1
+          fi
+
+          lowest=$(printf '%s\n%s\n' "$npm_version" "$NPM_STAGED_PUBLISH_FLOOR" | sort -V | head -n1)
+          if [ "$lowest" != "$NPM_STAGED_PUBLISH_FLOOR" ]; then
+            echo "::error::npm ${npm_version} is below the staged-publishing floor ${NPM_STAGED_PUBLISH_FLOOR}"
+            exit 1
+          fi
+          echo "node ${node_version}, npm ${npm_version}, staged publishing available"
+
+      - name: Download the tarball
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: rehearsal-${{ github.ref_name }}
+          path: ${{ runner.temp }}/stage
+
+      # The digest travelled in the same artifact as the tarball, so it proves
+      # the two arrived together rather than proving where they came from. What
+      # it catches is a truncated or partly written transfer.
+      - name: The tarball is the one that was packed
+        run: |
+          cd "$RUNNER_TEMP/stage"
+          sha256sum --check --strict tarball.sha256
+
+          count=$(find . -name '*.tgz' -type f | wc -l)
+          if [ "$count" -ne 1 ]; then
+            echo "::error::the artifact holds ${count} tarballs and exactly one was expected"
+            exit 1
+          fi
+
+          tar -xzOf ./*.tgz package/package.json > packed.json
+          node -e '
+            const { readFileSync } = require("node:fs")
+            const [file, name, version] = process.argv.slice(1)
+            const packed = JSON.parse(readFileSync(file, "utf8"))
+            const fail = message => { console.error(`::error::${message}`); process.exitCode = 1 }
+
+            if (packed.name !== name) fail(`the tarball would publish as ${packed.name}, not ${name}`)
+            if (packed.version !== version) fail(`the tarball is version ${packed.version}, and the tag says ${version}`)
+            if (process.exitCode !== 1) console.log(`staging ${packed.name}@${packed.version}`)
+          ' packed.json "$PACKAGE_NAME" "${GITHUB_REF_NAME#v}"
+
+      # The whole rehearsal, in one command. The dist-tag and the registry are
+      # stated, so nothing goes live under npm's default `latest` and nothing is
+      # staged to whichever registry the runner's configuration happened to name.
+      #
+      # `npm stage publish` and never `npm publish`: the trusted publisher is
+      # configured stage-only, so an ordinary publish is what this rehearsal
+      # expects npm to refuse.
+      - name: Stage the package
+        run: |
+          cd "$RUNNER_TEMP/stage"
+          tarball=$(find . -name '*.tgz' -type f)
+          npm stage publish "$tarball" --tag "$DIST_TAG" --registry="$NPM_REGISTRY"

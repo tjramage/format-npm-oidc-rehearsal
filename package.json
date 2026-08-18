@@ -1,0 +1,24 @@
+{
+	"name": "@tjramage/oidc-rehearsal",
+	"version": "0.0.0",
+	"description": "A throwaway package used once to rehearse npm staged publishing over GitHub OIDC. Not for use.",
+	"license": "MIT",
+	"type": "module",
+	"main": "./index.js",
+	"exports": "./index.js",
+	"files": [
+		"index.js",
+		"LICENSE",
+		"README.md"
+	],
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/tjramage/format-npm-oidc-rehearsal.git"
+	},
+	"publishConfig": {
+		"access": "public",
+		"tag": "rehearsal",
+		"registry": "https://registry.npmjs.org/"
+	},
+	"sideEffects": false
+}
