@@ -1,6 +1,6 @@
 {
 	"name": "@tjramage/oidc-rehearsal",
-	"version": "0.0.1",
+	"version": "0.0.2-publish-probe",
 	"description": "A throwaway package used once to rehearse npm staged publishing over GitHub OIDC. Not for use.",
 	"license": "MIT",
 	"type": "module",
